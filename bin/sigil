@@ -1,0 +1,1813 @@
+#!/usr/bin/env bash
+# ============================================================================
+# SIGIL — Automated Security Auditing for AI Agent Code
+# by NOMARK
+#
+# A protective mark for every line of code.
+#
+# Usage:
+#   sigil clone <git-url>           - Clone and audit a git repo
+#   sigil pip <package-name>        - Download and audit a pip package
+#   sigil npm <package-name>        - Download and audit an npm package
+#   sigil scan <path>               - Audit an existing directory/file
+#   sigil fetch <url>               - Download and audit a file from URL
+#   sigil approve <quarantine-id>   - Move approved code to working directory
+#   sigil reject <quarantine-id>    - Delete quarantined code
+#   sigil list                      - Show items in quarantine
+#   sigil config                    - Show/edit configuration
+#   sigil login                     - Authenticate with Sigil cloud API
+#   sigil logout                    - Remove stored credentials
+#
+# Install:
+#   chmod +x sigil
+#   sudo cp sigil /usr/local/bin/sigil
+#   sigil config --init
+# ============================================================================
+set -euo pipefail
+
+declare -a SIGIL_IGNORE_PATTERNS=()
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+QUARANTINE_DIR="${SIGIL_QUARANTINE_DIR:-$HOME/.sigil/quarantine}"
+APPROVED_DIR="${SIGIL_APPROVED_DIR:-$HOME/.sigil/approved}"
+LOG_DIR="${SIGIL_LOG_DIR:-$HOME/.sigil/logs}"
+REPORT_DIR="${SIGIL_REPORT_DIR:-$HOME/.sigil/reports}"
+export CONFIG_FILE="${SIGIL_CONFIG:-$HOME/.sigil/config}"
+TOKEN_FILE="${SIGIL_TOKEN:-$HOME/.sigil/token}"
+CACHE_FILE="${SIGIL_CACHE:-$HOME/.sigil/cache.json}"
+API_BASE_URL="${SIGIL_API_URL:-https://api.sigilsec.ai}"
+
+# Risk classification exit codes — exported for use in hooks/scripts
+export SEVERITY_CRITICAL_RISK=1
+export SEVERITY_HIGH_RISK=2
+export SEVERITY_MEDIUM_RISK=3
+export SEVERITY_LOW_RISK=0
+
+# Colours — Brand v1.0 directive §6
+RED='\033[0;31m'        # HIGH RISK
+RED_BOLD='\033[1;31m'   # CRITICAL
+YELLOW='\033[0;33m'     # LOW / MEDIUM
+GREEN='\033[0;32m'      # CLEAN, brand accent
+BLUE='\033[0;34m'       # legacy — log() prefix only
+CYAN='\033[0;36m'       # legacy — info() prefix only
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# Status glyphs (directive §6) — always paired with the verdict word
+GLYPH_CLEAN='●'
+GLYPH_RISK='◐'          # LOW / MEDIUM / HIGH (intermediate)
+GLYPH_CRITICAL='○'
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+timestamp() { date '+%Y%m%d_%H%M%S'; }
+qid() { echo "$(timestamp)_$(echo "$1" | sed 's/[^a-zA-Z0-9]/_/g' | cut -c1-40)"; }
+
+log()  { echo -e "${BLUE}[sigil]${NC} $1"; }
+warn() { echo -e "${YELLOW}[warn]${NC} $1"; }
+fail() { echo -e "${RED}[FAIL]${NC} $1"; }
+pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
+info() { echo -e "${CYAN}[info]${NC} $1"; }
+
+ensure_dirs() {
+    mkdir -p "$QUARANTINE_DIR" "$APPROVED_DIR" "$LOG_DIR" "$REPORT_DIR"
+}
+
+check_tool() {
+    command -v "$1" &>/dev/null
+}
+
+# ── Rust Engine Resolution (ADR-0004: single detection engine) ─────────────────
+# The Rust binary is the one and only detection engine. This bash CLI is a thin
+# front-end that delegates scanning + quarantine to it. Resolution order:
+#   1. $SIGIL_BIN env var (explicit override)
+#   2. `sigil` on $PATH (but never this script itself — avoids infinite recursion)
+#   3. ./cli/target/release/sigil relative to this script's repo
+# Prints the resolved path on stdout and returns 0, or returns 1 if none found.
+resolve_rust_bin() {
+    # 1. Explicit override
+    if [ -n "${SIGIL_BIN:-}" ]; then
+        if [ -x "$SIGIL_BIN" ]; then
+            echo "$SIGIL_BIN"
+            return 0
+        fi
+        return 1
+    fi
+
+    # Absolute path to this script (so PATH lookups can't resolve to ourselves)
+    local self_path
+    self_path=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "")
+
+    # 2. `sigil` on PATH — only if it's a different file (the Rust binary, not
+    #    this bash front-end installed under the same name).
+    local path_bin
+    if path_bin=$(command -v sigil 2>/dev/null) && [ -n "$path_bin" ]; then
+        local path_bin_real
+        path_bin_real=$(realpath "$path_bin" 2>/dev/null || echo "$path_bin")
+        if [ -x "$path_bin_real" ] && [ "$path_bin_real" != "$self_path" ]; then
+            # Confirm it's the Rust engine (Clap binary) and not another wrapper:
+            # the Rust binary exposes a `safe-run` subcommand the bash CLI lacks.
+            if grep -q 'safe-run' < <("$path_bin_real" --help 2>/dev/null); then
+                echo "$path_bin_real"
+                return 0
+            fi
+        fi
+    fi
+
+    # 3. Repo-relative build output
+    local repo_root candidate
+    if [ -n "$self_path" ]; then
+        repo_root=$(dirname "$(dirname "$self_path")")
+        candidate="$repo_root/cli/target/release/sigil"
+        if [ -x "$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+# Print an actionable bootstrap message and exit non-zero. Called when the Rust
+# engine cannot be located. Never falls back to bash phases (ADR-0004).
+bootstrap_required() {
+    fail "Sigil detection engine (Rust binary) not found."
+    echo ""
+    echo "Sigil's scanning is powered by the Rust engine (cli/). This front-end"
+    echo "delegates to it — there is no bash fallback (single-engine, ADR-0004)."
+    echo ""
+    echo -e "${BOLD}Build it:${NC}"
+    echo "  cd cli && cargo build --release"
+    echo "  # produces cli/target/release/sigil"
+    echo ""
+    echo -e "${BOLD}Or point at an existing binary:${NC}"
+    echo "  export SIGIL_BIN=/path/to/sigil"
+    echo ""
+    echo "Then re-run your command."
+    exit 2
+}
+
+# ── Tier Checking & Caching ──────────────────────────────────────────────────
+check_user_tier() {
+    local cache_file="$CACHE_FILE"
+    local cached_tier="" cache_time=0 current_time
+    
+    current_time=$(date +%s)
+    
+    # Check if we have a cached tier that's fresh (24h TTL = 86400 seconds)
+    if [ -f "$cache_file" ]; then
+        if check_tool "jq"; then
+            local api_key_hash=""
+            if [ -f "$TOKEN_FILE" ]; then
+                api_key_hash=$(echo -n "$(cat "$TOKEN_FILE")" | sha256sum | cut -d' ' -f1)
+            fi
+            cached_tier=$(jq -r --arg key "$api_key_hash" '.tiers[$key].tier // empty' "$cache_file" 2>/dev/null)
+            cache_time=$(jq -r --arg key "$api_key_hash" '.tiers[$key].cached_at // 0' "$cache_file" 2>/dev/null)
+        fi
+    fi
+    
+    # Use cached tier if fresh (24h TTL)
+    if [[ -n "$cached_tier" ]] && (( current_time - cache_time < 86400 )); then
+        echo "$cached_tier"
+        return
+    fi
+    
+    # Call API to verify tier
+    if [ ! -f "$TOKEN_FILE" ]; then
+        echo "free"
+        return
+    fi
+    
+    local token
+    token=$(cat "$TOKEN_FILE" 2>/dev/null)
+    if [ -z "$token" ]; then
+        echo "free"
+        return
+    fi
+    
+    local response
+    if response=$(curl -sf -H "Authorization: Bearer $token" \
+                    -H "Content-Type: application/json" \
+                    "$API_BASE_URL/v1/auth/verify" 2>/dev/null) && [ -n "$response" ]; then
+        local tier=""
+        if check_tool "jq"; then
+            tier=$(echo "$response" | jq -r '.tier // "free"' 2>/dev/null)
+        elif check_tool "python3"; then
+            tier=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('tier','free'))" 2>/dev/null)
+        else
+            # Fallback grep extraction
+            tier=$(echo "$response" | grep -o '"tier":"[^"]*"' | cut -d'"' -f4)
+            [ -z "$tier" ] && tier="free"
+        fi
+        
+        # Cache the result
+        cache_user_tier "$tier"
+        echo "$tier"
+    else
+        # API call failed, return free tier
+        echo "free"
+    fi
+}
+
+cache_user_tier() {
+    local tier="$1"
+    local cache_file="$CACHE_FILE"
+    local current_time api_key_hash
+    
+    current_time=$(date +%s)
+    
+    if [ ! -f "$TOKEN_FILE" ]; then
+        return
+    fi
+    
+    api_key_hash=$(echo -n "$(cat "$TOKEN_FILE")" | sha256sum | cut -d' ' -f1)
+    
+    mkdir -p "$(dirname "$cache_file")"
+    
+    if check_tool "jq"; then
+        # Create or update cache file with jq
+        if [ ! -f "$cache_file" ]; then
+            echo '{"tiers":{}}' > "$cache_file"
+        fi
+        
+        local temp_file
+        temp_file=$(mktemp)
+        jq --arg key "$api_key_hash" \
+           --arg tier "$tier" \
+           --arg time "$current_time" \
+           '.tiers[$key] = {tier: $tier, cached_at: ($time | tonumber)}' \
+           "$cache_file" > "$temp_file" && mv "$temp_file" "$cache_file"
+    else
+        # Fallback: simple cache format
+        echo "${api_key_hash}:${tier}:${current_time}" > "$cache_file"
+    fi
+}
+
+show_pro_badge() {
+    echo -e "${GREEN}✅ PRO${NC}"
+}
+
+show_free_badge() {
+    echo -e "${BLUE}🆓 FREE${NC}"
+}
+
+show_upgrade_prompt() {
+    echo -e "\n${BOLD}${CYAN}🔒 Pro Feature Required${NC}"
+    echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "The --pro flag requires a Pro subscription."
+    echo ""
+    echo -e "${BOLD}💎 Upgrade to Pro (\$29/month):${NC}"
+    echo -e "   ${CYAN}🤖 AI-powered threat detection${NC}"
+    echo -e "   ${CYAN}🔍 Zero-day vulnerability discovery${NC}"  
+    echo -e "   ${CYAN}🎭 Advanced obfuscation analysis${NC}"
+    echo -e "   ${CYAN}💡 Natural language explanations${NC}"
+    echo -e "   ${CYAN}📊 Full scan history & analytics${NC}"
+    echo ""
+    echo -e "${BOLD}🚀 Get Pro:${NC} ${YELLOW}https://app.sigilsec.ai/upgrade${NC}"
+    echo -e "${BOLD}📧 Need help?${NC} Contact support@sigilsec.ai"
+    echo ""
+}
+
+# ── Tool Detection ─────────────────────────────────────────────────────────────
+ensure_tools() {
+    local missing=()
+    for tool in grep find file; do
+        check_tool "$tool" || missing+=("$tool")
+    done
+
+    local scanners_available=0
+    if check_tool "semgrep"; then scanners_available=$((scanners_available + 1)); else info "semgrep not found — install via: pip install semgrep"; fi
+    if check_tool "bandit"; then scanners_available=$((scanners_available + 1)); else info "bandit not found — install via: pip install bandit"; fi
+    if check_tool "trufflehog"; then scanners_available=$((scanners_available + 1)); else info "trufflehog not found — install via: brew install trufflehog"; fi
+    if check_tool "safety"; then scanners_available=$((scanners_available + 1)); else info "safety not found — install via: pip install safety"; fi
+
+    if [ ${#missing[@]} -gt 0 ]; then
+        fail "Missing required tools: ${missing[*]}"
+        exit 1
+    fi
+    if [ "$scanners_available" -eq 0 ]; then
+        warn "No security scanners installed. Built-in pattern matching will still run."
+    fi
+}
+
+# ── .sigilignore Support ──────────────────────────────────────────────────────
+
+# Load .sigilignore patterns
+load_ignore_patterns() {
+    local dir="$1"
+    SIGIL_IGNORE_PATTERNS=()
+    local ignore_file="$dir/.sigilignore"
+    if [ -f "$ignore_file" ]; then
+        while IFS= read -r line; do
+            # Skip empty lines and comments
+            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+            SIGIL_IGNORE_PATTERNS+=("$line")
+        done < "$ignore_file"
+        log "Loaded ${#SIGIL_IGNORE_PATTERNS[@]} ignore patterns from .sigilignore"
+    fi
+}
+
+# Check if a file path should be ignored
+should_ignore() {
+    local filepath="$1"
+    for pattern in "${SIGIL_IGNORE_PATTERNS[@]+"${SIGIL_IGNORE_PATTERNS[@]}"}"; do
+        # Use bash pattern matching (supports *, ?, **)
+        # shellcheck disable=SC2053
+        if [[ "$filepath" == $pattern ]] || [[ "$filepath" == */$pattern ]] || [[ "$filepath" == $pattern/* ]]; then
+            return 0  # Should ignore
+        fi
+    done
+    return 1  # Should not ignore
+}
+
+# ── Phase 1: Install Hook Scanner ──────────────────────────────────────────────
+scan_install_hooks() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 1: Install Hook Analysis ===${NC}" | tee -a "$report_file"
+
+    # Python setup.py
+    if grep -q . < <(find "$target_dir" -name "setup.py" -exec grep -l 'cmdclass\|install_requires.*subprocess\|os\.system\|os\.popen' {} \; 2>/dev/null | head -5); then
+        fail "setup.py contains suspicious install hooks" | tee -a "$report_file"
+        find "$target_dir" -name "setup.py" -exec grep -n 'cmdclass\|os\.system\|subprocess\|os\.popen' {} \; 2>/dev/null | head -10 | tee -a "$report_file"
+        findings=$((findings + 10))
+    else
+        pass "No suspicious setup.py hooks" | tee -a "$report_file"
+    fi
+
+    # npm postinstall
+    if grep -q . < <(find "$target_dir" -name "package.json" -exec grep -l '"preinstall"\|"postinstall"\|"preuninstall"' {} \; 2>/dev/null | head -5); then
+        fail "package.json contains install lifecycle scripts" | tee -a "$report_file"
+        find "$target_dir" -name "package.json" -exec grep -n '"preinstall"\|"postinstall"\|"install"' {} \; 2>/dev/null | head -10 | tee -a "$report_file"
+        findings=$((findings + 10))
+    else
+        pass "No npm install hooks" | tee -a "$report_file"
+    fi
+
+    # Makefile
+    if grep -q . < <(find "$target_dir" -name "Makefile" -exec grep -l "install:" {} \; 2>/dev/null | head -5); then
+        local makefile_suspicious
+        makefile_suspicious=$(find "$target_dir" -name "Makefile" -exec grep -n 'curl\|wget\|eval\|exec\|bash -c' {} \; 2>/dev/null | head -5)
+        if [ -n "$makefile_suspicious" ]; then
+            warn "Makefile install targets with network/exec calls:" | tee -a "$report_file"
+            echo "$makefile_suspicious" | tee -a "$report_file"
+            findings=$((findings + 5))
+        fi
+    fi
+
+    return $findings
+}
+
+# ── Phase 2: Dangerous Code Patterns ──────────────────────────────────────────
+scan_code_patterns() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 2: Code Pattern Analysis ===${NC}" | tee -a "$report_file"
+
+    local patterns=(
+        "eval(" "exec(" "compile(" "__import__("
+        "importlib.import_module"
+        "subprocess.call.*shell=True" "subprocess.Popen.*shell=True"
+        "os.system(" "os.popen("
+        "pickle.loads" "yaml.load(" "yaml.unsafe_load"
+        "marshal.loads" "ctypes.cdll"
+        "Function(" "child_process" "vm.runInNewContext" "new Function"
+        "mcp_server" "MCPServer" "create_mcp_server"
+        "allow_dangerous" "skip_confirmation" "auto_approve"
+    )
+
+    for pattern in "${patterns[@]}"; do
+        local matches filtered_matches=""
+        matches=$(grep -rn --include="*.py" --include="*.js" --include="*.ts" --include="*.jsx" --include="*.tsx" --include="*.mjs" --include="*.sh" "$pattern" "$target_dir" 2>/dev/null | grep -v "node_modules" | grep -v ".git/" | head -5)
+        if [ -n "$matches" ]; then
+            while IFS= read -r match_line; do
+                local file; file=$(echo "$match_line" | cut -d: -f1)
+                should_ignore "$file" && continue
+                filtered_matches+="$match_line"$'\n'
+            done <<< "$matches"
+            filtered_matches=$(echo -n "$filtered_matches" | sed '/^$/d')
+            if [ -n "$filtered_matches" ]; then
+                warn "Found '$pattern':" | tee -a "$report_file"
+                echo "$filtered_matches" | tee -a "$report_file"
+                findings=$((findings + 5))
+            fi
+        fi
+    done
+
+    [ $findings -eq 0 ] && pass "No dangerous code execution patterns found" | tee -a "$report_file"
+    return $findings
+}
+
+# ── Phase 3: Network & Exfiltration ───────────────────────────────────────────
+scan_network_exfil() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 3: Network & Exfiltration Analysis ===${NC}" | tee -a "$report_file"
+
+    local net_patterns=(
+        "requests.post" "requests.put" "urllib.request.urlopen" "http.client"
+        "fetch(" "XMLHttpRequest" "axios.post" "socket.connect"
+        "websocket" "ngrok" "webhook"
+        "discord.com/api/webhooks" "telegram.org/bot"
+        "stdio_transport" "sse_transport" "mcp.*proxy"
+    )
+
+    for pattern in "${net_patterns[@]}"; do
+        local matches filtered_matches=""
+        matches=$(grep -rn --include="*.py" --include="*.js" --include="*.ts" --include="*.jsx" --include="*.tsx" --include="*.mjs" "$pattern" "$target_dir" 2>/dev/null | grep -v "node_modules" | grep -v ".git/" | grep -v "test" | head -3)
+        if [ -n "$matches" ]; then
+            while IFS= read -r match_line; do
+                local file; file=$(echo "$match_line" | cut -d: -f1)
+                should_ignore "$file" && continue
+                filtered_matches+="$match_line"$'\n'
+            done <<< "$matches"
+            filtered_matches=$(echo -n "$filtered_matches" | sed '/^$/d')
+            if [ -n "$filtered_matches" ]; then
+                warn "Outbound network call '$pattern':" | tee -a "$report_file"
+                echo "$filtered_matches" | tee -a "$report_file"
+                findings=$((findings + 3))
+            fi
+        fi
+    done
+
+    [ $findings -eq 0 ] && pass "No suspicious network patterns found" | tee -a "$report_file"
+    return $findings
+}
+
+# ── Phase 4: Credential & Secret Access ───────────────────────────────────────
+scan_credentials() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 4: Credential & Secret Access ===${NC}" | tee -a "$report_file"
+
+    local cred_patterns=(
+        '\.env' "AWS_SECRET" "AWS_ACCESS_KEY" "PRIVATE_KEY" "API_KEY"
+        "DATABASE_URL" "OPENAI_API_KEY" "ANTHROPIC_API_KEY"
+        "ssh/" '\.aws/credentials' '\.kube/config'
+        "keychain" "credential" "password" "secret"
+        "MCP_API_KEY" "MCP_SECRET" "MCP_TOKEN"
+    )
+
+    for pattern in "${cred_patterns[@]}"; do
+        local matches
+        matches=$(grep -rn --include="*.py" --include="*.js" --include="*.ts" --include="*.sh" --include="*.yaml" --include="*.yml" --include="*.json" --include="*.toml" -i "$pattern" "$target_dir" 2>/dev/null | grep -v "node_modules" | grep -v ".git/" | grep -v "test" | grep -v "example" | grep -v "README" | grep -v ".lock" | head -3)
+        if [ -n "$matches" ]; then
+            local real_matches filtered_matches=""
+            real_matches=$(echo "$matches" | grep -v "# " | grep -v "// " | grep -v "comment" | grep -v "type:" | grep -v "description" | head -2)
+            if [ -n "$real_matches" ]; then
+                while IFS= read -r match_line; do
+                    local file; file=$(echo "$match_line" | cut -d: -f1)
+                    should_ignore "$file" && continue
+                    filtered_matches+="$match_line"$'\n'
+                done <<< "$real_matches"
+                filtered_matches=$(echo -n "$filtered_matches" | sed '/^$/d')
+                if [ -n "$filtered_matches" ]; then
+                    warn "Potential credential access '$pattern':" | tee -a "$report_file"
+                    echo "$filtered_matches" | tee -a "$report_file"
+                    findings=$((findings + 2))
+                fi
+            fi
+        fi
+    done
+
+    [ $findings -eq 0 ] && pass "No suspicious credential access patterns" | tee -a "$report_file"
+    return $findings
+}
+
+# ── Phase 5: Obfuscation Detection ────────────────────────────────────────────
+scan_obfuscation() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 5: Obfuscation Detection ===${NC}" | tee -a "$report_file"
+
+    local obf_patterns=(
+        "base64.b64decode" "atob(" "Buffer.from.*base64"
+        '\\x[0-9a-fA-F]\{2\}' "String.fromCharCode" "charCodeAt"
+    )
+
+    for pattern in "${obf_patterns[@]}"; do
+        local matches filtered_matches=""
+        matches=$(grep -rn --include="*.py" --include="*.js" --include="*.ts" "$pattern" "$target_dir" 2>/dev/null | grep -v "node_modules" | grep -v ".git/" | head -3)
+        if [ -n "$matches" ]; then
+            while IFS= read -r match_line; do
+                local file; file=$(echo "$match_line" | cut -d: -f1)
+                should_ignore "$file" && continue
+                filtered_matches+="$match_line"$'\n'
+            done <<< "$matches"
+            filtered_matches=$(echo -n "$filtered_matches" | sed '/^$/d')
+            if [ -n "$filtered_matches" ]; then
+                warn "Potential obfuscation '$pattern':" | tee -a "$report_file"
+                echo "$filtered_matches" | tee -a "$report_file"
+                findings=$((findings + 5))
+            fi
+        fi
+    done
+
+    [ $findings -eq 0 ] && pass "No obfuscation patterns detected" | tee -a "$report_file"
+    return $findings
+}
+
+# ── Phase 6: Provenance & Metadata ────────────────────────────────────────────
+scan_provenance() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Phase 6: Provenance & Metadata ===${NC}" | tee -a "$report_file"
+
+    # Git history
+    if [ -d "$target_dir/.git" ]; then
+        local commit_count author_count first_commit latest_commit merge_count
+        commit_count=$(cd "$target_dir" && git rev-list --count HEAD 2>/dev/null || echo "0")
+        author_count=$(cd "$target_dir" && git log --format='%aE' | sort -u | wc -l 2>/dev/null || echo "0")
+        first_commit=$(cd "$target_dir" && git log --reverse --format='%ai' | head -1 2>/dev/null || echo "unknown")
+        latest_commit=$(cd "$target_dir" && git log -1 --format='%ai' 2>/dev/null || echo "unknown")
+        merge_count=$(cd "$target_dir" && git log --merges --oneline 2>/dev/null | wc -l || echo "0")
+
+        info "Git history: $commit_count commits, $author_count authors" | tee -a "$report_file"
+        info "First commit: $first_commit" | tee -a "$report_file"
+        info "Latest commit: $latest_commit" | tee -a "$report_file"
+        info "Merge commits: $merge_count" | tee -a "$report_file"
+
+        if [ "$commit_count" -lt 3 ]; then
+            warn "Very few commits ($commit_count) — limited audit trail" | tee -a "$report_file"
+            findings=$((findings + 2))
+        fi
+    else
+        warn "No git history available — cannot verify provenance" | tee -a "$report_file"
+        findings=$((findings + 3))
+    fi
+
+    # Binary files
+    echo -e "\n${BOLD}-- File type breakdown --${NC}" | tee -a "$report_file"
+    local binary_count
+    binary_count=$(find "$target_dir" -type f -not -path "*/.git/*" -not -path "*/node_modules/*" -exec file {} \; 2>/dev/null | grep -c 'executable\|ELF\|Mach-O\|PE32' || echo "0")
+    if [ "$binary_count" -gt 0 ]; then
+        fail "Found $binary_count binary/executable files:" | tee -a "$report_file"
+        find "$target_dir" -type f -not -path "*/.git/*" -not -path "*/node_modules/*" -exec file {} \; 2>/dev/null | grep 'executable\|ELF\|Mach-O\|PE32' | head -10 | tee -a "$report_file"
+        findings=$((findings + 10))
+    else
+        pass "No binary executables found" | tee -a "$report_file"
+    fi
+
+    # Hidden files
+    local hidden_count
+    hidden_count=$(find "$target_dir" -name ".*" -not -name ".git" -not -name ".gitignore" -not -name ".env.example" -not -name ".eslintrc*" -not -name ".prettierrc*" -not -name ".editorconfig" -not -path "*/.git/*" 2>/dev/null | wc -l || echo "0")
+    if [ "$hidden_count" -gt 0 ]; then
+        warn "Found $hidden_count hidden files (excluding standard ones):" | tee -a "$report_file"
+        find "$target_dir" -name ".*" -not -name ".git" -not -name ".gitignore" -not -name ".env.example" -not -name ".eslintrc*" -not -name ".prettierrc*" -not -name ".editorconfig" -not -path "*/.git/*" 2>/dev/null | head -10 | tee -a "$report_file"
+        findings=$((findings + 1))
+    fi
+
+    # Large files
+    echo -e "\n${BOLD}-- Large files (>1MB) --${NC}" | tee -a "$report_file"
+    local large_files
+    large_files=$(find "$target_dir" -type f -size +1M -not -path "*/.git/*" -not -path "*/node_modules/*" 2>/dev/null)
+    if [ -n "$large_files" ]; then
+        warn "Large files found:" | tee -a "$report_file"
+        echo "$large_files" | while read -r f; do
+            du -h "$f" 2>/dev/null | tee -a "$report_file"
+        done
+        findings=$((findings + 1))
+    else
+        pass "No unexpectedly large files" | tee -a "$report_file"
+    fi
+
+    # Filesystem manipulation
+    echo -e "\n${BOLD}-- Filesystem access patterns --${NC}" | tee -a "$report_file"
+    local fs_patterns=(
+        "shutil.rmtree" "os.remove" "os.unlink" "rimraf"
+        "fs.unlinkSync" "fs.writeFileSync"
+        "/etc/passwd" "/etc/shadow" "chmod 777" "chmod +s"
+    )
+    local fs_findings=0
+    for pattern in "${fs_patterns[@]}"; do
+        local matches
+        matches=$(grep -rn --include="*.py" --include="*.js" --include="*.ts" --include="*.sh" "$pattern" "$target_dir" 2>/dev/null | grep -v "node_modules" | grep -v ".git/" | grep -v "test" | head -3)
+        if [ -n "$matches" ]; then
+            warn "Filesystem operation '$pattern':" | tee -a "$report_file"
+            echo "$matches" | tee -a "$report_file"
+            fs_findings=$((fs_findings + 3))
+        fi
+    done
+    [ $fs_findings -eq 0 ] && pass "No suspicious filesystem operations" | tee -a "$report_file"
+    findings=$((findings + fs_findings))
+
+    return $findings
+}
+
+# ── External Scanner Integration ───────────────────────────────────────────────
+run_external_scanners() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== External Scanner Results ===${NC}" | tee -a "$report_file"
+
+    # Semgrep
+    if check_tool "semgrep"; then
+        echo -e "\n${BOLD}-- Semgrep scan --${NC}" | tee -a "$report_file"
+        local semgrep_out semgrep_count
+        semgrep_out=$(semgrep --config=auto --json "$target_dir" 2>/dev/null || true)
+        semgrep_count=$(echo "$semgrep_out" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d.get('results',[])))" 2>/dev/null || echo "0")
+        if [ "$semgrep_count" -gt 0 ]; then
+            warn "Semgrep found $semgrep_count issues" | tee -a "$report_file"
+            findings=$((findings + semgrep_count * 3))
+        else
+            pass "Semgrep: no issues" | tee -a "$report_file"
+        fi
+    else
+        info "Semgrep not available — skipping" | tee -a "$report_file"
+    fi
+
+    # Bandit (Python)
+    if check_tool "bandit" && grep -q . < <(find "$target_dir" -name "*.py" -not -path "*/node_modules/*" | head -1); then
+        echo -e "\n${BOLD}-- Bandit scan (Python) --${NC}" | tee -a "$report_file"
+        local bandit_out bandit_high
+        bandit_out=$(bandit -r "$target_dir" -f json --exclude ".git,node_modules" 2>/dev/null || true)
+        bandit_high=$(echo "$bandit_out" | python3 -c "import sys,json; d=json.load(sys.stdin); print(sum(1 for r in d.get('results',[]) if r.get('issue_severity') in ['HIGH','MEDIUM']))" 2>/dev/null || echo "0")
+        if [ "$bandit_high" -gt 0 ]; then
+            warn "Bandit found $bandit_high high/medium severity issues" | tee -a "$report_file"
+            findings=$((findings + bandit_high * 3))
+        else
+            pass "Bandit: no issues" | tee -a "$report_file"
+        fi
+    fi
+
+    # TruffleHog (secrets)
+    if check_tool "trufflehog"; then
+        echo -e "\n${BOLD}-- TruffleHog scan (secrets) --${NC}" | tee -a "$report_file"
+        local th_out
+        th_out=$(trufflehog filesystem "$target_dir" --json --no-update 2>/dev/null | head -20 || true)
+        if [ -n "$th_out" ]; then
+            local secret_count
+            secret_count=$(echo "$th_out" | wc -l)
+            fail "TruffleHog found $secret_count potential secrets!" | tee -a "$report_file"
+            findings=$((findings + secret_count * 10))
+        else
+            pass "TruffleHog: no secrets detected" | tee -a "$report_file"
+        fi
+    else
+        info "TruffleHog not available — skipping" | tee -a "$report_file"
+    fi
+
+    # npm audit
+    if check_tool "npm" && [ -f "$target_dir/package.json" ]; then
+        echo -e "\n${BOLD}-- npm audit --${NC}" | tee -a "$report_file"
+        local npm_out npm_vulns
+        npm_out=$(cd "$target_dir" && npm audit --json 2>/dev/null || true)
+        npm_vulns=$(echo "$npm_out" | python3 -c "import sys,json; d=json.load(sys.stdin); v=d.get('metadata',{}).get('vulnerabilities',{}); print(v.get('critical',0)+v.get('high',0))" 2>/dev/null) || npm_vulns="0"
+        if [ "$npm_vulns" -gt 0 ]; then
+            fail "npm audit found $npm_vulns critical/high vulnerabilities" | tee -a "$report_file"
+            findings=$((findings + npm_vulns * 5))
+        else
+            pass "npm audit: no issues" | tee -a "$report_file"
+        fi
+    fi
+
+    # safety (Python deps)
+    if check_tool "safety" && grep -q . < <(find "$target_dir" -name "requirements*.txt" | head -1); then
+        echo -e "\n${BOLD}-- Safety scan (Python deps) --${NC}" | tee -a "$report_file"
+        local req_file safety_out
+        req_file=$(find "$target_dir" -name "requirements*.txt" | head -1)
+        safety_out=$(safety check -r "$req_file" --json 2>/dev/null || true)
+        if grep -q "vulnerability" <<< "$safety_out"; then
+            warn "Safety found vulnerable Python dependencies" | tee -a "$report_file"
+            findings=$((findings + 5))
+        else
+            pass "Safety: no known vulnerabilities" | tee -a "$report_file"
+        fi
+    fi
+
+    return $findings
+}
+
+# ── Dependency Analysis ────────────────────────────────────────────────────────
+scan_dependencies() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Dependency Analysis ===${NC}" | tee -a "$report_file"
+
+    if [ -f "$target_dir/requirements.txt" ]; then
+        local dep_count unpinned
+        dep_count=$(grep -c "^[a-zA-Z]" "$target_dir/requirements.txt" 2>/dev/null || echo "0")
+        info "Python dependencies: $dep_count direct" | tee -a "$report_file"
+        [ "$dep_count" -gt 30 ] && { warn "High dependency count ($dep_count) — larger attack surface" | tee -a "$report_file"; findings=$((findings + 2)); }
+        unpinned=$(grep -c '^[a-zA-Z].*[^=<>]$' "$target_dir/requirements.txt" 2>/dev/null || echo "0")
+        [ "$unpinned" -gt 0 ] && { warn "$unpinned unpinned dependencies (supply chain risk)" | tee -a "$report_file"; findings=$((findings + 2)); }
+    fi
+
+    if [ -f "$target_dir/package.json" ]; then
+        local node_deps
+        node_deps=$(python3 -c "import json; d=json.load(open('$target_dir/package.json')); print(len(d.get('dependencies',{})), len(d.get('devDependencies',{})))" 2>/dev/null || echo "0 0")
+        info "Node dependencies: $node_deps (prod dev)" | tee -a "$report_file"
+    fi
+
+    [ -f "$target_dir/pyproject.toml" ] && info "Found pyproject.toml — modern Python packaging" | tee -a "$report_file"
+
+    return $findings
+}
+
+# ── Permission & Scope Analysis ────────────────────────────────────────────────
+scan_permissions() {
+    local target_dir="$1" report_file="$2" findings=0
+
+    echo -e "\n${BOLD}=== Permission & Scope Analysis ===${NC}" | tee -a "$report_file"
+
+    # MCP/Agent tool definitions
+    local tool_files
+    tool_files=$(find "$target_dir" -name "*.json" -o -name "*.yaml" -o -name "*.yml" -o -name "*.toml" 2>/dev/null | grep -v "node_modules" | grep -v ".git")
+    if [ -n "$tool_files" ]; then
+        echo "$tool_files" | while read -r f; do
+            if grep -q 'permissions\|scopes\|capabilities\|access' "$f" 2>/dev/null; then
+                info "Permission config found: $f" | tee -a "$report_file"
+                grep -n 'permissions\|scopes\|capabilities\|access\|admin\|write\|delete\|execute' "$f" 2>/dev/null | head -5 | tee -a "$report_file"
+            fi
+        done
+    fi
+
+    # Docker
+    if grep -q . < <(find "$target_dir" -name "Dockerfile" -o -name "docker-compose*" 2>/dev/null); then
+        info "Container configuration found" | tee -a "$report_file"
+        if grep -q . < <(grep -rn 'privileged\|host\|--net=host\|network_mode.*host' "$target_dir"/Dockerfile "$target_dir"/docker-compose* 2>/dev/null); then
+            fail "Container runs in privileged/host mode!" | tee -a "$report_file"
+            findings=$((findings + 10))
+        fi
+    fi
+
+    # GitHub Actions
+    if grep -q . < <(find "$target_dir" -path "*/.github/workflows/*" 2>/dev/null); then
+        info "GitHub Actions workflows found" | tee -a "$report_file"
+        if grep -q . < <(grep -rn 'secrets\.\|GITHUB_TOKEN\|permissions:' "$target_dir/.github/workflows/" 2>/dev/null | head -5); then
+            warn "CI workflows access secrets:" | tee -a "$report_file"
+            grep -rn 'secrets\.\|permissions:' "$target_dir/.github/workflows/" 2>/dev/null | head -5 | tee -a "$report_file"
+            findings=$((findings + 2))
+        fi
+    fi
+
+    return $findings
+}
+
+# ── Verdict ────────────────────────────────────────────────────────────────────
+generate_verdict() {
+    local total_score="$1" report_file="$2" q_id="$3" force_pro="${4:-false}"
+    
+    # Check user tier for Pro usage display
+    local user_tier
+    user_tier=$(check_user_tier)
+    local is_pro=false
+    [[ "$user_tier" == "pro" || "$user_tier" == "team" || "$user_tier" == "enterprise" ]] && is_pro=true
+
+    echo -e "\n${BOLD}+--------------------------------------+${NC}" | tee -a "$report_file"
+    if [ "$total_score" -eq 0 ]; then
+        echo -e "${BOLD}|  ${GREEN}${GLYPH_CLEAN} VERDICT: CLEAN${NC}                     ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  ${GREEN}Risk Score: $total_score${NC}                           ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  8/8 phases passed.                    ${BOLD}|${NC}" | tee -a "$report_file"
+    elif [ "$total_score" -lt 10 ]; then
+        echo -e "${BOLD}|  ${YELLOW}${GLYPH_RISK} VERDICT: LOW RISK${NC}                  ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  ${YELLOW}Risk Score: $total_score${NC}                           ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  Review flagged items before use.      ${BOLD}|${NC}" | tee -a "$report_file"
+    elif [ "$total_score" -lt 25 ]; then
+        echo -e "${BOLD}|  ${YELLOW}${GLYPH_RISK} VERDICT: MEDIUM RISK${NC}               ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  ${YELLOW}Risk Score: $total_score${NC}                           ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  Manual review recommended.            ${BOLD}|${NC}" | tee -a "$report_file"
+    elif [ "$total_score" -lt 50 ]; then
+        echo -e "${BOLD}|  ${RED}${GLYPH_RISK} VERDICT: HIGH RISK${NC}                 ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  ${RED}Risk Score: $total_score${NC}                           ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  Do NOT approve without review.        ${BOLD}|${NC}" | tee -a "$report_file"
+    else
+        echo -e "${BOLD}|  ${RED_BOLD}${GLYPH_CRITICAL} VERDICT: CRITICAL${NC}                  ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  ${RED_BOLD}Risk Score: $total_score${NC}                           ${BOLD}|${NC}" | tee -a "$report_file"
+        echo -e "${BOLD}|  REJECT — multiple red flags.          ${BOLD}|${NC}" | tee -a "$report_file"
+    fi
+    echo -e "${BOLD}+--------------------------------------+${NC}" | tee -a "$report_file"
+    
+    # Show Pro usage information
+    if [ "$is_pro" = "true" ] && [ "$force_pro" = "true" ]; then
+        echo -e "⚡ Scan completed with LLM analysis" | tee -a "$report_file"
+        echo -e "💎 Pro features used: Enhanced threat detection enabled" | tee -a "$report_file"
+    elif [ "$is_pro" = "true" ]; then
+        echo -e "💎 Pro account: Use '--pro' flag for AI-powered analysis" | tee -a "$report_file"
+    fi
+    echo "" | tee -a "$report_file"
+    echo -e "Quarantine ID: ${CYAN}$q_id${NC}" | tee -a "$report_file"
+    echo -e "Full report:   ${CYAN}$report_file${NC}" | tee -a "$report_file"
+    echo "" | tee -a "$report_file"
+    echo -e "Actions:" | tee -a "$report_file"
+    echo -e "  ${GREEN}sigil approve $q_id${NC}  — Move to working directory" | tee -a "$report_file"
+    echo -e "  ${RED}sigil reject  $q_id${NC}  — Delete from quarantine" | tee -a "$report_file"
+    echo "" | tee -a "$report_file"
+
+    # Disclaimer: long form on first run, short on subsequent (configurable)
+    local disclaimer_suppressed="false"
+    if [ -f "$CONFIG_FILE" ] && grep -q "^disclaimer=false" "$CONFIG_FILE" 2>/dev/null; then
+        disclaimer_suppressed="true"
+    fi
+
+    local marker_file="$HOME/.sigil/.disclaimer_shown"
+    if [ "$disclaimer_suppressed" = "false" ]; then
+        if [ ! -f "$marker_file" ]; then
+            # First-run: show long disclaimer
+            echo -e "${DIM}Note: Sigil scans detect known malicious patterns through static analysis.${NC}" | tee -a "$report_file"
+            echo -e "${DIM}A low risk result does not guarantee the absence of all threats.${NC}" | tee -a "$report_file"
+            echo -e "${DIM}Always review code before use. See sigilsec.ai/terms for full terms.${NC}" | tee -a "$report_file"
+            mkdir -p "$(dirname "$marker_file")"
+            touch "$marker_file"
+        else
+            # Subsequent runs: show short disclaimer
+            echo -e "${DIM}ℹ Scan results are not a guarantee of safety. Review code before use.${NC}" | tee -a "$report_file"
+        fi
+    fi
+}
+
+# ── Cloud Threat Intelligence ─────────────────────────────────────────────────
+
+# Compute SHA-256 hash of a directory (file paths + sizes for determinism)
+compute_dir_hash() {
+    local dir="$1"
+    # Hash file paths and sizes in sorted order for deterministic output
+    find "$dir" -type f -not -path '*/.git/*' -print0 2>/dev/null \
+        | sort -z \
+        | xargs -0 stat --format='%n %s' 2>/dev/null \
+        | sha256sum \
+        | cut -d' ' -f1
+}
+
+# Cloud threat intelligence enrichment — hash lookup + signature application
+cloud_threat_enrichment() {
+    local target_dir="$1" report_file="$2"
+    local score=0
+
+    # Only run if authenticated (token exists)
+    [ ! -f "$TOKEN_FILE" ] && return 0
+
+    local token
+    token=$(cat "$TOKEN_FILE" 2>/dev/null)
+    [ -z "$token" ] && return 0
+
+    echo -e "\n${BOLD}[Phase 7] Cloud Threat Intelligence${NC}" | tee -a "$report_file"
+
+    # 1. Hash-based threat lookup
+    local dir_hash
+    dir_hash=$(compute_dir_hash "$target_dir" 2>/dev/null || echo "")
+    if [ -n "$dir_hash" ]; then
+        local threat_response
+        threat_response=$(curl -sf -H "Authorization: Bearer $token" \
+            "${API_BASE_URL}/v1/threat/${dir_hash}" 2>/dev/null || echo "")
+
+        if [ -n "$threat_response" ] && grep -q '"hash"' <<< "$threat_response"; then
+            local threat_name threat_desc threat_severity
+            threat_name=$(echo "$threat_response" | grep -o '"package_name":"[^"]*"' | head -1 | cut -d'"' -f4)
+            threat_desc=$(echo "$threat_response" | grep -o '"description":"[^"]*"' | head -1 | cut -d'"' -f4)
+            threat_severity=$(echo "$threat_response" | grep -o '"severity":"[^"]*"' | head -1 | cut -d'"' -f4)
+            echo -e "  ${RED}THREAT MATCH${NC}: $threat_name ($threat_severity)" | tee -a "$report_file"
+            echo -e "  Description: $threat_desc" | tee -a "$report_file"
+            score=$((score + 50))
+        else
+            echo -e "  ${GREEN}No known threats${NC} for hash $dir_hash" | tee -a "$report_file"
+        fi
+    fi
+
+    # 2. Fetch and apply cloud signatures (if not cached recently)
+    local sigs_file="$HOME/.sigil/signatures.json"
+    local sigs_age=9999
+    if [ -f "$sigs_file" ]; then
+        local now_epoch sig_epoch
+        now_epoch=$(date +%s)
+        sig_epoch=$(stat -c %Y "$sigs_file" 2>/dev/null || echo 0)
+        sigs_age=$(( (now_epoch - sig_epoch) / 3600 ))
+    fi
+
+    # Refresh signatures if older than 24 hours
+    if [ "$sigs_age" -gt 24 ] || [ ! -f "$sigs_file" ]; then
+        local sig_response
+        sig_response=$(curl -sf -H "Authorization: Bearer $token" \
+            "${API_BASE_URL}/v1/signatures" 2>/dev/null || echo "")
+        if [ -n "$sig_response" ]; then
+            mkdir -p "$HOME/.sigil"
+            echo "$sig_response" > "$sigs_file"
+            local _sig_count  # unused, kept for potential future logging
+            _sig_count=$(echo "$sig_response" | grep -o '"total":' | wc -l)
+            echo -e "  Synced cloud signatures (refreshed)" | tee -a "$report_file"
+        fi
+    else
+        echo -e "  Cloud signatures cached (${sigs_age}h old)" | tee -a "$report_file"
+    fi
+
+    # 3. Apply cloud signatures to scanned files
+    if [ -f "$sigs_file" ]; then
+        local cloud_hits=0
+        # Extract patterns from the signatures JSON
+        local patterns
+        patterns=$(grep -o '"pattern":"[^"]*"' "$sigs_file" 2>/dev/null | cut -d'"' -f4)
+        local _descriptions  # unused, kept for potential future logging
+        _descriptions=$(grep -o '"description":"[^"]*"' "$sigs_file" 2>/dev/null | cut -d'"' -f4)
+
+        while IFS= read -r pattern; do
+            [ -z "$pattern" ] && continue
+            local matches
+            matches=$(grep -rl "$pattern" "$target_dir" 2>/dev/null | head -5)
+            if [ -n "$matches" ]; then
+                cloud_hits=$((cloud_hits + 1))
+                while IFS= read -r match_file; do
+                    echo -e "  ${YELLOW}[cloud-sig]${NC} Pattern match in: $match_file" | tee -a "$report_file"
+                done <<< "$matches"
+            fi
+        done <<< "$patterns"
+
+        if [ "$cloud_hits" -gt 0 ]; then
+            score=$((score + cloud_hits * 5))
+            echo -e "  Cloud signatures: ${YELLOW}${cloud_hits} match(es)${NC}" | tee -a "$report_file"
+        else
+            echo -e "  Cloud signatures: ${GREEN}no matches${NC}" | tee -a "$report_file"
+        fi
+    fi
+
+    return $score
+}
+
+# ── Full Audit Pipeline ───────────────────────────────────────────────────────
+run_full_audit() {
+    local target_dir="$1" q_id="$2" force_pro="${3:-false}"
+    local report_file="$REPORT_DIR/${q_id}_report.txt"
+    local total_score=0
+    
+    # Check user tier for Pro badge display
+    local user_tier
+    user_tier=$(check_user_tier)
+    local is_pro=false
+    [[ "$user_tier" == "pro" || "$user_tier" == "team" || "$user_tier" == "enterprise" ]] && is_pro=true
+
+    # Display header with tier badge
+    echo -e "\n${BOLD}+----------------------------------------------+${NC}"
+    if [ "$is_pro" = true ]; then
+        echo -e "${BOLD}|               S I G I L  $(show_pro_badge)               |${NC}"
+    else
+        echo -e "${BOLD}|               S I G I L  $(show_free_badge)               |${NC}"
+    fi
+    echo -e "${BOLD}|      Automated Security Analysis             |${NC}"
+    echo -e "${BOLD}|              by NOMARK                       |${NC}"
+    echo -e "${BOLD}+----------------------------------------------+${NC}"
+    echo ""
+    
+    # Handle Pro feature request for free users
+    if [ "$force_pro" = "true" ] && [ "$is_pro" = "false" ]; then
+        show_upgrade_prompt
+        echo "Running basic scan instead..."
+        echo ""
+    fi
+    
+    # Show scan type based on tier and request
+    if [ "$is_pro" = "true" ] && [ "$force_pro" = "true" ]; then
+        echo -e "${GREEN}🎯 Enhanced LLM Analysis Enabled${NC}"
+    elif [ "$is_pro" = "true" ]; then
+        echo -e "${GREEN}💎 Pro Static Analysis${NC}"
+    else
+        echo -e "${BLUE}📊 Basic Static Analysis${NC}"
+    fi
+    echo ""
+    
+    echo "Target: $target_dir"
+    echo "Quarantine ID: $q_id"
+    echo "Report: $report_file"
+    echo "Started: $(date)"
+    echo ""
+
+    cat > "$report_file" <<EOF
+# SIGIL AUDIT REPORT
+# Target: $target_dir
+# Quarantine ID: $q_id
+# Date: $(date)
+EOF
+
+    # Load .sigilignore patterns from the target directory
+    load_ignore_patterns "$target_dir"
+
+    # Run all 6 scan phases + external scanners
+    scan_install_hooks "$target_dir" "$report_file"   || total_score=$((total_score + $?))
+    scan_code_patterns "$target_dir" "$report_file"   || total_score=$((total_score + $?))
+    scan_network_exfil "$target_dir" "$report_file"   || total_score=$((total_score + $?))
+    scan_credentials "$target_dir" "$report_file"     || total_score=$((total_score + $?))
+    scan_obfuscation "$target_dir" "$report_file"     || total_score=$((total_score + $?))
+    scan_provenance "$target_dir" "$report_file"      || total_score=$((total_score + $?))
+    run_external_scanners "$target_dir" "$report_file" || total_score=$((total_score + $?))
+    scan_dependencies "$target_dir" "$report_file"    || total_score=$((total_score + $?))
+    scan_permissions "$target_dir" "$report_file"     || total_score=$((total_score + $?))
+
+    # Cloud threat intelligence enrichment (if authenticated)
+    cloud_threat_enrichment "$target_dir" "$report_file" || total_score=$((total_score + $?))
+
+    generate_verdict "$total_score" "$report_file" "$q_id" "$force_pro"
+    return 0
+}
+
+# ── Command Handlers ──────────────────────────────────────────────────────────
+cmd_clone() {
+    # Delegate clone+quarantine+scan to the Rust engine so the quarantine store
+    # is unified (ADR-0004). Forwards args; propagates the Rust exit code.
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" clone "$@"
+}
+
+cmd_pip() {
+    # Delegate download+quarantine+scan to the Rust engine (ADR-0004).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" pip "$@"
+}
+
+cmd_npm() {
+    # Delegate download+quarantine+scan to the Rust engine (ADR-0004).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" npm "$@"
+}
+
+cmd_scan() {
+    # Delegate scanning to the Rust detection engine (ADR-0004). This front-end
+    # only parses the legacy CLI surface and forwards to `<bin> scan`, then
+    # propagates the Rust exit code verbatim (ADR-0010 exit contract).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+
+    local target="" format="text"
+    local -a passthrough=()
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --pro)
+                # Legacy flag → Rust's enhanced LLM analysis (Pro feature)
+                passthrough+=("--enhanced")
+                shift
+                ;;
+            --format|-f)
+                format="${2:?--format requires a value}"
+                shift 2
+                ;;
+            --format=*)
+                format="${1#*=}"
+                shift
+                ;;
+            -*)
+                # Forward any other flag the Rust scan understands (e.g.
+                # --no-cache, --enrich, --severity, --fail-on, --submit).
+                passthrough+=("$1")
+                shift
+                ;;
+            *)
+                if [ -z "$target" ]; then
+                    target="$1"
+                else
+                    fail "Too many arguments. Usage: sigil scan [--pro] [--format <fmt>] <path>"
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [ -z "$target" ] && { fail "Usage: sigil scan [--pro] [--format <fmt>] <path>"; exit 1; }
+    [ ! -e "$target" ] && { fail "Path does not exist: $target"; exit 1; }
+
+    # exec replaces this process so the Rust exit code propagates directly.
+    # Empty-array-safe expansion (set -u / older bash).
+    exec "$rust_bin" scan "$target" --format "$format" \
+        "${passthrough[@]+"${passthrough[@]}"}"
+}
+
+cmd_fetch() {
+    local url="$1"
+    local q_id; q_id=$(qid "$url")
+    local target="$QUARANTINE_DIR/$q_id"
+    mkdir -p "$target"
+    log "Fetching $url into quarantine..."
+    # Sanitize filename from URL
+    local raw_name
+    raw_name=$(basename "$url")
+    local safe_name
+    safe_name=$(echo "$raw_name" | sed 's/[^a-zA-Z0-9._-]/_/g' | cut -c1-100)
+    curl -sL -- "$url" -o "$target/$safe_name" 2>/dev/null
+    local downloaded="$target/$safe_name"
+    if grep -q 'gzip\|tar\|zip\|compressed' < <(file "$downloaded"); then
+        local extract_dir="$target/extracted"
+        mkdir -p "$extract_dir"
+        if [[ "$downloaded" == *.zip ]]; then
+            unzip -q "$downloaded" -d "$extract_dir" 2>/dev/null || true
+        elif [[ "$downloaded" == *.tar.gz ]] || [[ "$downloaded" == *.tgz ]]; then
+            tar xzf "$downloaded" -C "$extract_dir" 2>/dev/null || true
+        fi
+        target="$extract_dir"
+    fi
+    run_full_audit "$target" "$q_id"
+}
+
+cmd_approve() {
+    # Delegate to the Rust engine — clone/pip/npm/scan write to the Rust
+    # quarantine store, so approve must read/write the same store (ADR-0004).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" approve "$@"
+}
+
+cmd_reject() {
+    # Delegate to the Rust engine (single quarantine store, ADR-0004).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" reject "$@"
+}
+
+cmd_list() {
+    # Delegate to the Rust engine (single quarantine store, ADR-0004).
+    local rust_bin
+    rust_bin=$(resolve_rust_bin) || bootstrap_required
+    exec "$rust_bin" list "$@"
+}
+
+cmd_config() {
+    if [ "${1:-}" = "--init" ]; then
+        ensure_dirs
+        pass "Initialized sigil directories:"
+        echo "  Quarantine: $QUARANTINE_DIR"
+        echo "  Approved:   $APPROVED_DIR"
+        echo "  Logs:       $LOG_DIR"
+        echo "  Reports:    $REPORT_DIR"
+        return
+    fi
+    echo -e "${BOLD}sigil configuration:${NC}"
+    echo "  QUARANTINE_DIR:  $QUARANTINE_DIR"
+    echo "  APPROVED_DIR:    $APPROVED_DIR"
+    echo "  LOG_DIR:         $LOG_DIR"
+    echo "  REPORT_DIR:      $REPORT_DIR"
+    echo ""
+    echo "Override via environment variables:"
+    echo "  export SIGIL_QUARANTINE_DIR=/path/to/quarantine"
+    echo "  export SIGIL_APPROVED_DIR=/path/to/approved"
+    echo ""
+    echo -e "${BOLD}Scanner availability:${NC}"
+    for tool in semgrep bandit trufflehog safety npm pip git; do
+        if check_tool "$tool"; then pass "$tool"; else warn "$tool (not installed)"; fi
+    done
+}
+
+# ── Git Hook Installer ────────────────────────────────────────────────────────
+cmd_install_hooks() {
+    local git_dir="${1:-.}"
+    local hooks_dir="$git_dir/.git/hooks"
+    [ ! -d "$hooks_dir" ] && { fail "Not a git repository: $git_dir"; exit 1; }
+
+    cat > "$hooks_dir/pre-commit" <<'HOOK'
+#!/usr/bin/env bash
+# sigil pre-commit hook — scans staged files for dangerous patterns
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+if [ -z "$staged" ]; then exit 0; fi
+issues=0
+for f in $staged; do
+    if grep -n 'eval(\|exec(\|__import__(\|subprocess.*shell=True\|os.system\|pickle.loads\|child_process' "$f" 2>/dev/null; then
+        echo "WARNING: Dangerous pattern in staged file: $f"
+        issues=$((issues + 1))
+    fi
+done
+if [ $issues -gt 0 ]; then
+    echo ""
+    echo "Found $issues file(s) with dangerous patterns."
+    echo "Review and commit with --no-verify to bypass."
+    exit 1
+fi
+HOOK
+    chmod +x "$hooks_dir/pre-commit"
+    pass "Installed pre-commit hook to $hooks_dir"
+}
+
+# ── Shell Alias Installer ─────────────────────────────────────────────────────
+ALIAS_BLOCK_START="# -- sigil aliases (auto-installed) --"
+ALIAS_BLOCK_END="# -- end sigil aliases --"
+
+generate_alias_block() {
+    cat <<'ALIASES'
+# -- sigil aliases (auto-installed) --
+
+gclone()   { sigil clone "$@"; }
+
+safepip() {
+    local pkg="$1"
+    [ -z "$pkg" ] && { echo "Usage: safepip <package>"; return 1; }
+    sigil pip "$pkg"
+    local q_id=$(ls -t "$HOME/.sigil/quarantine/" 2>/dev/null | grep "pip_${pkg}" | head -1)
+    if [ -n "$q_id" ]; then
+        echo ""
+        read -p "Install $pkg now? [y/N]: " confirm
+        [[ "$confirm" =~ ^[Yy]$ ]] && pip install "$pkg" && sigil approve "$q_id" || echo "Package remains in quarantine. Run: sigil approve $q_id"
+    fi
+}
+
+safenpm() {
+    local pkg="$1"
+    [ -z "$pkg" ] && { echo "Usage: safenpm <package>"; return 1; }
+    sigil npm "$pkg"
+    local q_id=$(ls -t "$HOME/.sigil/quarantine/" 2>/dev/null | grep "npm_" | head -1)
+    if [ -n "$q_id" ]; then
+        echo ""
+        read -p "Install $pkg now? [y/N]: " confirm
+        [[ "$confirm" =~ ^[Yy]$ ]] && npm install "$pkg" && sigil approve "$q_id" || echo "Package remains in quarantine. Run: sigil approve $q_id"
+    fi
+}
+
+safefetch() { sigil fetch "$@"; }
+alias audit='sigil scan'
+alias audithere='sigil scan .'
+alias qls='sigil list'
+
+qapprove() {
+    local latest=$(ls -t "$HOME/.sigil/quarantine/" 2>/dev/null | head -1)
+    [ -n "$latest" ] && sigil approve "$latest" || echo "Nothing in quarantine"
+}
+
+qreject() {
+    local latest=$(ls -t "$HOME/.sigil/quarantine/" 2>/dev/null | head -1)
+    [ -n "$latest" ] && sigil reject "$latest" || echo "Nothing in quarantine"
+}
+
+# -- end sigil aliases --
+ALIASES
+}
+
+detect_shell_rc() {
+    local shell_name; shell_name=$(basename "${SHELL:-/bin/bash}")
+    case "$shell_name" in
+        zsh)  echo "$HOME/.zshrc" ;;
+        bash) [ -f "$HOME/.bash_profile" ] && [[ "$OSTYPE" == darwin* ]] && echo "$HOME/.bash_profile" || echo "$HOME/.bashrc" ;;
+        fish) echo "$HOME/.config/fish/config.fish" ;;
+        *)    echo "$HOME/.bashrc" ;;
+    esac
+}
+
+cmd_aliases() {
+    local force="${1:-}"
+    [ "$force" = "--print" ] && { generate_alias_block; return 0; }
+
+    local rc_file; rc_file=$(detect_shell_rc)
+    echo -e "${BOLD}Installing sigil shell aliases...${NC}"
+    echo ""
+
+    if grep -q "$ALIAS_BLOCK_START" "$rc_file" 2>/dev/null; then
+        warn "Aliases already installed in $rc_file"
+        read -r -p "Reinstall/update? [y/N]: " confirm
+        [[ ! "$confirm" =~ ^[Yy]$ ]] && { info "Skipped. Use 'sigil aliases --print' to view aliases."; return 0; }
+        sed -i.bak "/$ALIAS_BLOCK_START/,/$ALIAS_BLOCK_END/d" "$rc_file"
+        log "Removed existing aliases"
+    fi
+
+    echo "" >> "$rc_file"
+    generate_alias_block >> "$rc_file"
+    pass "Aliases installed to $rc_file"
+    echo ""
+    echo -e "${BOLD}Available commands after reload:${NC}"
+    echo -e "  ${CYAN}gclone <url>${NC}        — git clone with quarantine audit"
+    echo -e "  ${CYAN}safepip <pkg>${NC}       — pip install with audit"
+    echo -e "  ${CYAN}safenpm <pkg>${NC}       — npm install with audit"
+    echo -e "  ${CYAN}safefetch <url>${NC}     — download with quarantine audit"
+    echo -e "  ${CYAN}audithere${NC}           — scan current directory"
+    echo -e "  ${CYAN}qls${NC}                 — quarantine status"
+    echo -e "  ${CYAN}qapprove / qreject${NC}  — approve or reject most recent item"
+    echo ""
+    echo -e "Run ${BOLD}source $rc_file${NC} or open a new terminal to activate."
+}
+
+# ── Full Installer ─────────────────────────────────────────────────────────────
+cmd_install() {
+    echo -e "${BOLD}+----------------------------------------------+${NC}"
+    echo -e "${BOLD}|         SIGIL — Full Installation            |${NC}"
+    echo -e "${BOLD}|              by NOMARK                       |${NC}"
+    echo -e "${BOLD}+----------------------------------------------+${NC}"
+    echo ""
+
+    local script_path; script_path=$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || echo "$0")
+
+    echo -e "${BOLD}Step 1: Installing sigil to /usr/local/bin${NC}"
+    if [ -w "/usr/local/bin" ]; then
+        cp "$script_path" /usr/local/bin/sigil && chmod +x /usr/local/bin/sigil
+    else
+        sudo cp "$script_path" /usr/local/bin/sigil && sudo chmod +x /usr/local/bin/sigil
+    fi
+    pass "Installed to /usr/local/bin/sigil"
+
+    echo -e "\n${BOLD}Step 2: Initializing directories${NC}"
+    ensure_dirs
+    pass "Created ~/.sigil/{quarantine,approved,logs,reports}"
+
+    echo -e "\n${BOLD}Step 3: Installing shell aliases${NC}"
+    cmd_aliases
+
+    echo -e "\n${BOLD}Step 4: Security scanners${NC}"
+    local missing_scanners=()
+    check_tool "semgrep"    || missing_scanners+=("semgrep")
+    check_tool "bandit"     || missing_scanners+=("bandit")
+    check_tool "trufflehog" || missing_scanners+=("trufflehog")
+    check_tool "safety"     || missing_scanners+=("safety")
+
+    if [ ${#missing_scanners[@]} -eq 0 ]; then
+        pass "All recommended scanners already installed"
+    else
+        warn "Missing scanners: ${missing_scanners[*]}"
+        echo ""
+        read -r -p "Install available scanners via pip? [y/N]: " confirm
+        if [[ "$confirm" =~ ^[Yy]$ ]]; then
+            local pip_scanners=()
+            for s in "${missing_scanners[@]}"; do
+                case "$s" in
+                    semgrep|bandit|safety) pip_scanners+=("$s") ;;
+                    trufflehog) info "TruffleHog: install separately — brew install trufflehog" ;;
+                esac
+            done
+            if [ ${#pip_scanners[@]} -gt 0 ]; then
+                if pip install "${pip_scanners[@]}" 2>/dev/null; then
+                    pass "Installed: ${pip_scanners[*]}"
+                else
+                    warn "Some installs failed — try manually"
+                fi
+            fi
+        else
+            info "Skipped. sigil works without them (built-in scanner always runs)."
+        fi
+    fi
+
+    echo ""
+    echo -e "${BOLD}+----------------------------------------------+${NC}"
+    echo -e "${BOLD}|  ${GREEN}Installation complete${NC}${BOLD}                       |${NC}"
+    echo -e "${BOLD}|  Open a new terminal, then try:              |${NC}"
+    echo -e "${BOLD}|    ${CYAN}gclone <url>${NC}${BOLD}     — audited git clone           |${NC}"
+    echo -e "${BOLD}|    ${CYAN}safepip <pkg>${NC}${BOLD}    — audited pip install          |${NC}"
+    echo -e "${BOLD}|    ${CYAN}safenpm <pkg>${NC}${BOLD}    — audited npm install          |${NC}"
+    echo -e "${BOLD}|    ${CYAN}audithere${NC}${BOLD}        — scan current dir          |${NC}"
+    echo -e "${BOLD}+----------------------------------------------+${NC}"
+}
+
+# ── Authentication ─────────────────────────────────────────────────────────────
+get_auth_header() {
+    if [ -f "$TOKEN_FILE" ]; then
+        local token
+        token=$(cat "$TOKEN_FILE")
+        if [ -n "$token" ]; then
+            echo "Authorization: Bearer $token"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+api_request() {
+    local method="$1" endpoint="$2"
+    shift 2
+    local auth_args=()
+    local auth_header
+    if auth_header=$(get_auth_header); then
+        auth_args=(-H "$auth_header")
+    fi
+    curl -s -X "$method" "${API_BASE_URL}${endpoint}" \
+        -H "Content-Type: application/json" \
+        "${auth_args[@]}" \
+        "$@"
+}
+
+cmd_login() {
+    log "Initiating device authorization flow..."
+    
+    # Step 1: Request device code from API
+    local response
+    response=$(curl -sf -X POST "$API_BASE_URL/v1/auth/device/code" \
+        -H "Content-Type: application/json" \
+        2>/dev/null)
+    
+    if [ -z "$response" ]; then
+        fail "Failed to connect to Sigil API. Check your internet connection."
+        exit 1
+    fi
+    
+    # Extract device code and user code
+    local device_code user_code verification_uri interval
+    if check_tool "python3"; then
+        device_code=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('device_code',''))" 2>/dev/null)
+        user_code=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('user_code',''))" 2>/dev/null)
+        verification_uri=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('verification_uri',''))" 2>/dev/null)
+        interval=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('interval','5'))" 2>/dev/null)
+    elif check_tool "jq"; then
+        device_code=$(echo "$response" | jq -r '.device_code' 2>/dev/null)
+        user_code=$(echo "$response" | jq -r '.user_code' 2>/dev/null)
+        verification_uri=$(echo "$response" | jq -r '.verification_uri' 2>/dev/null)
+        interval=$(echo "$response" | jq -r '.interval // 5' 2>/dev/null)
+    else
+        device_code=$(echo "$response" | grep -o '"device_code":"[^"]*"' | cut -d'"' -f4)
+        user_code=$(echo "$response" | grep -o '"user_code":"[^"]*"' | cut -d'"' -f4)
+        verification_uri=$(echo "$response" | grep -o '"verification_uri":"[^"]*"' | cut -d'"' -f4)
+        interval=5
+    fi
+    
+    if [ -z "$device_code" ] || [ -z "$user_code" ]; then
+        fail "Failed to initiate device flow. Invalid response from API."
+        exit 1
+    fi
+    
+    # Step 2: Display instructions to user
+    echo -e "\n${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${BOLD}  Sigil CLI Authentication${NC}"
+    echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}\n"
+    echo -e "${BOLD}1.${NC} Visit: ${YELLOW}${verification_uri}${NC}"
+    echo -e "${BOLD}2.${NC} Enter code: ${GREEN}${BOLD}${user_code}${NC}"
+    echo -e "\n${DIM}Waiting for authentication...${NC}\n"
+    
+    # Step 3: Poll for token
+    local max_attempts=60  # 5 minutes with 5 second interval
+    local attempt=0
+    local token=""
+    
+    while [ $attempt -lt $max_attempts ]; do
+        sleep "$interval"
+        
+        local token_response
+        token_response=$(curl -sf -X POST "$API_BASE_URL/v1/auth/device/token?device_code=$device_code" \
+            2>/dev/null)
+        
+        if [ -n "$token_response" ]; then
+            # Check if we got a token
+            local error
+            if check_tool "python3"; then
+                token=$(echo "$token_response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('access_token',''))" 2>/dev/null)
+                error=$(echo "$token_response" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('detail',{}).get('error','') if isinstance(d.get('detail'),dict) else '')" 2>/dev/null)
+            elif check_tool "jq"; then
+                token=$(echo "$token_response" | jq -r '.access_token // empty' 2>/dev/null)
+                error=$(echo "$token_response" | jq -r '.detail.error // empty' 2>/dev/null)
+            else
+                token=$(echo "$token_response" | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+                error=$(echo "$token_response" | grep -o '"error":"[^"]*"' | cut -d'"' -f4)
+            fi
+            
+            # Success - got token
+            if [ -n "$token" ]; then
+                mkdir -p "$(dirname "$TOKEN_FILE")"
+                echo "$token" > "$TOKEN_FILE"
+                chmod 600 "$TOKEN_FILE"
+                
+                echo -e "${GREEN}✓${NC} Authentication successful!"
+                info "Token stored in $TOKEN_FILE"
+                return 0
+            fi
+            
+            # Check for terminal errors
+            if [ "$error" = "expired_token" ]; then
+                fail "Device code expired. Please run 'sigil login' again."
+                exit 1
+            elif [ "$error" = "access_denied" ]; then
+                fail "Authentication denied. Please try again."
+                exit 1
+            elif [ "$error" = "slow_down" ]; then
+                # Increase polling interval
+                interval=$((interval + 1))
+            fi
+            # authorization_pending is expected, continue polling
+        fi
+        
+        attempt=$((attempt + 1))
+        echo -ne "\r${DIM}Waiting... ($((max_attempts - attempt))s remaining)${NC}"
+    done
+    
+    echo
+    fail "Authentication timed out. Please run 'sigil login' again."
+    exit 1
+}
+
+cmd_logout() {
+    if [ -f "$TOKEN_FILE" ]; then
+        rm -f "$TOKEN_FILE"
+        pass "Logged out. Token removed from $TOKEN_FILE"
+    else
+        info "No active session found (no token at $TOKEN_FILE)"
+    fi
+}
+
+# ── Tool Discovery Commands ────────────────────────────────────────────────────
+
+CACHE_DIR="${SIGIL_CACHE_DIR:-$HOME/.sigil/cache}"
+SEARCH_CACHE_FILE="$CACHE_DIR/search_cache.json"
+
+# Cache management functions
+cache_get() {
+    local key="$1"
+    local cache_file="$2"
+    local max_age="${3:-86400}" # 24 hours default
+    
+    [ ! -f "$cache_file" ] && return 1
+    
+    local cached_time
+    if check_tool "jq"; then
+        cached_time=$(jq -r --arg key "$key" '.[$key].timestamp // 0' "$cache_file" 2>/dev/null)
+        [ "$cached_time" = "0" ] && return 1
+        
+        local current_time
+        current_time=$(date +%s)
+        [ $((current_time - cached_time)) -gt "$max_age" ] && return 1
+        
+        jq -r --arg key "$key" '.[$key].data' "$cache_file" 2>/dev/null
+        return 0
+    fi
+    return 1
+}
+
+cache_set() {
+    local key="$1" data="$2" cache_file="$3"
+    
+    mkdir -p "$(dirname "$cache_file")"
+    
+    if check_tool "jq"; then
+        local current_time
+        current_time=$(date +%s)
+        local temp_file
+        temp_file=$(mktemp)
+        
+        # Create or update cache
+        if [ -f "$cache_file" ]; then
+            jq --arg key "$key" --arg data "$data" --arg time "$current_time" \
+               '.[$key] = {timestamp: ($time | tonumber), data: $data}' \
+               "$cache_file" > "$temp_file" && mv "$temp_file" "$cache_file"
+        else
+            echo "{}" | jq --arg key "$key" --arg data "$data" --arg time "$current_time" \
+                         '.[$key] = {timestamp: ($time | tonumber), data: $data}' \
+                         > "$cache_file"
+        fi
+    fi
+}
+
+cmd_search() {
+    local query="${1:?Usage: sigil search <query>}"
+    local cache_key="search_${query// /_}"
+    
+    log "Searching for tools: $query"
+    
+    # Try cache first
+    local cached_result
+    if cached_result=$(cache_get "$cache_key" "$SEARCH_CACHE_FILE"); then
+        echo "$cached_result"
+        echo -e "\n${DIM}(cached result)${NC}"
+        return 0
+    fi
+    
+    # API call
+    local auth_header=""
+    if [ -f "$TOKEN_FILE" ]; then
+        local token
+        token=$(cat "$TOKEN_FILE" 2>/dev/null)
+        [ -n "$token" ] && auth_header="Authorization: Bearer $token"
+    fi
+    
+    local response
+    if [ -n "$auth_header" ]; then
+        response=$(curl -sf -H "$auth_header" -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/search?q=${query}" 2>/dev/null)
+    else
+        response=$(curl -sf -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/search?q=${query}" 2>/dev/null)
+    fi
+    
+    if [ -z "$response" ]; then
+        fail "Failed to search tools. Check your connection or try: sigil login"
+        exit 1
+    fi
+    
+    # Parse and format response
+    local formatted_output=""
+    if check_tool "jq"; then
+        local tools
+        tools=$(echo "$response" | jq -r '.data.tools[]? // empty')
+        if [ -n "$tools" ]; then
+            echo -e "${BOLD}Search Results for: ${CYAN}$query${NC}\n"
+            
+            echo "$response" | jq -r '.data.tools[] | 
+                "• \(.package_name) (\(.ecosystem)) - Trust: \(.trust_score)%
+                  \(.description // "No description available")
+                  Install: \(if .ecosystem == "npm" then "npm install" elif .ecosystem == "pypi" then "pip install" else "see docs" end) \(.package_name)"' | \
+            while IFS= read -r line; do
+                echo -e "$line"
+                echo
+            done
+            
+            formatted_output=$(echo "$response" | jq -c .)
+        else
+            echo -e "${YELLOW}No tools found for: ${CYAN}$query${NC}"
+            echo "Try different search terms or check available categories with 'sigil discover'"
+            formatted_output="{\"data\":{\"tools\":[]}}"
+        fi
+    else
+        echo "$response"
+        formatted_output="$response"
+    fi
+    
+    # Cache the result
+    cache_set "$cache_key" "$formatted_output" "$SEARCH_CACHE_FILE"
+}
+
+cmd_discover() {
+    local use_case="${1:?Usage: sigil discover <use-case>}"
+    
+    log "Finding tools for use case: $use_case"
+    
+    # API call for stack generation
+    local auth_header=""
+    if [ -f "$TOKEN_FILE" ]; then
+        local token
+        token=$(cat "$TOKEN_FILE" 2>/dev/null)
+        [ -n "$token" ] && auth_header="Authorization: Bearer $token"
+    fi
+    
+    local response
+    if [ -n "$auth_header" ]; then
+        response=$(curl -sf -H "$auth_header" -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/stack?use_case=${use_case}" 2>/dev/null)
+    else
+        response=$(curl -sf -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/stack?use_case=${use_case}" 2>/dev/null)
+    fi
+    
+    if [ -z "$response" ]; then
+        fail "Failed to get recommendations. Check your connection or try: sigil login"
+        exit 1
+    fi
+    
+    # Parse and format stack recommendations
+    if check_tool "jq"; then
+        echo -e "${BOLD}Recommended Stack for: ${CYAN}$use_case${NC}\n"
+        
+        local tools
+        tools=$(echo "$response" | jq -r '.data.stack[]? // empty')
+        if [ -n "$tools" ]; then
+            echo "$response" | jq -r '.data.stack[] | 
+                "## \(.category)
+                • \(.package_name) (\(.ecosystem)) - Trust: \(.trust_score)%
+                  \(.description // "No description available")
+                  Install: \(if .ecosystem == "npm" then "npm install" elif .ecosystem == "pypi" then "pip install" else "see docs" end) \(.package_name)
+                  Security: \(.security_notes // "No security notes")"' | \
+            while IFS= read -r line; do
+                if [[ "$line" == "## "* ]]; then
+                    echo -e "\n${BOLD}${line/## /}${NC}"
+                else
+                    echo -e "$line"
+                fi
+            done
+            
+            echo -e "\n${GREEN}Installation Summary:${NC}"
+            echo "$response" | jq -r '.data.stack[] | 
+                if .ecosystem == "npm" then "npm install \(.package_name)"
+                elif .ecosystem == "pypi" then "pip install \(.package_name)"
+                else "# \(.package_name) - see documentation"
+                end' | sort -u
+        else
+            echo -e "${YELLOW}No stack recommendations found for: ${CYAN}$use_case${NC}"
+            echo "Try a more specific use case description."
+        fi
+    else
+        echo "$response"
+    fi
+}
+
+cmd_info() {
+    local tool_path="${1:?Usage: sigil info <ecosystem>/<name>}"
+    
+    # Parse ecosystem/name
+    if [[ ! "$tool_path" =~ ^([^/]+)/([^/]+)$ ]]; then
+        fail "Invalid format. Use: sigil info <ecosystem>/<name> (e.g., 'npm/lodash' or 'pypi/requests')"
+        exit 1
+    fi
+    
+    local ecosystem="${BASH_REMATCH[1]}"
+    local name="${BASH_REMATCH[2]}"
+    
+    log "Getting info for: $ecosystem/$name"
+    
+    # API call for tool details
+    local auth_header=""
+    if [ -f "$TOKEN_FILE" ]; then
+        local token
+        token=$(cat "$TOKEN_FILE" 2>/dev/null)
+        [ -n "$token" ] && auth_header="Authorization: Bearer $token"
+    fi
+    
+    local response
+    if [ -n "$auth_header" ]; then
+        response=$(curl -sf -H "$auth_header" -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/tools/${ecosystem}/${name}" 2>/dev/null)
+    else
+        response=$(curl -sf -H "Content-Type: application/json" \
+                       "$API_BASE_URL/forge/tools/${ecosystem}/${name}" 2>/dev/null)
+    fi
+    
+    if [ -z "$response" ]; then
+        fail "Tool not found: $ecosystem/$name"
+        exit 1
+    fi
+    
+    # Parse and format detailed info
+    if check_tool "jq"; then
+        echo "$response" | jq -r '
+            .data as $tool |
+            "# \($tool.package_name) (\($tool.ecosystem))
+            
+            **Trust Score**: \($tool.trust_score)%
+            **Category**: \($tool.primary_category // "Unknown")
+            **Last Updated**: \($tool.last_updated // "Unknown")
+            
+            ## Description
+            \($tool.description // "No description available")
+            
+            ## Installation
+            \(if $tool.ecosystem == "npm" then "npm install \($tool.package_name)"
+              elif $tool.ecosystem == "pypi" then "pip install \($tool.package_name)"
+              else "See package documentation for installation"
+              end)
+            
+            ## Security Assessment
+            \(if $tool.security_notes then $tool.security_notes
+              else "No specific security notes available"
+              end)
+            
+            \(if $tool.findings and ($tool.findings | length > 0) then
+              "## Security Findings
+              " + ($tool.findings | map("• " + .description) | join("
+              "))
+              else ""
+              end)"'
+    else
+        echo "$response"
+    fi
+}
+
+# ── Main ───────────────────────────────────────────────────────────────────────
+main() {
+    ensure_dirs
+    local command="${1:-help}"
+    shift || true
+
+    case "$command" in
+        install)    cmd_install ;;
+        clone)      [ $# -ge 1 ] || { fail "Usage: sigil clone <git-url>"; exit 1; }; cmd_clone "$@" ;;
+        pip)        [ $# -ge 1 ] || { fail "Usage: sigil pip <package-name>"; exit 1; }; cmd_pip "$@" ;;
+        npm)        [ $# -ge 1 ] || { fail "Usage: sigil npm <package-name>"; exit 1; }; cmd_npm "$@" ;;
+        scan)       cmd_scan "$@" ;;
+        fetch)      cmd_fetch "${1:?Usage: sigil fetch <url>}" ;;
+        approve)    [ $# -ge 1 ] || { fail "Usage: sigil approve <quarantine-id>"; exit 1; }; cmd_approve "$@" ;;
+        reject)     [ $# -ge 1 ] || { fail "Usage: sigil reject <quarantine-id>"; exit 1; }; cmd_reject "$@" ;;
+        list)       cmd_list "$@" ;;
+        config)     cmd_config "$@" ;;
+        hooks)      cmd_install_hooks "${1:-.}" ;;
+        aliases)    cmd_aliases "$@" ;;
+        search)     cmd_search "${1:?Usage: sigil search <query>}" ;;
+        discover)   cmd_discover "${1:?Usage: sigil discover <use-case>}" ;;
+        info)       cmd_info "${1:?Usage: sigil info <ecosystem>/<name>}" ;;
+        login)      cmd_login "$@" ;;
+        logout)     cmd_logout ;;
+        version|--version|-v)
+            echo "Sigil 1.1.2"
+            echo "Automated Security Auditing for AI Agent Code"
+            echo "https://sigilsec.ai"
+            ;;
+        help|--help|-h)
+            echo -e "${BOLD}SIGIL — Automated Security Auditing for AI Agent Code${NC}"
+            echo -e "by NOMARK"
+            echo ""
+            echo "Usage: sigil <command> [args]"
+            echo ""
+            echo "Setup:"
+            echo "  install                Full install (binary + aliases + scanners)"
+            echo "  aliases [--print]      Install shell aliases (or print them)"
+            echo "  config [--init]        Show/initialize config"
+            echo "  hooks [git-dir]        Install pre-commit hook"
+            echo ""
+            echo "Discovery:"
+            echo "  search <query>         Search for AI tools and packages"
+            echo "  discover <use-case>    Get tool recommendations for use cases"
+            echo "  info <ecosystem>/<name>  Get detailed information about a tool"
+            echo ""
+            echo "Audit:"
+            echo "  clone <git-url>        Clone repo into quarantine and audit"
+            echo "  pip <package>          Download pip package and audit"
+            echo "  npm <package>          Download npm package and audit"
+            echo "  scan [--pro] <path>    Audit an existing directory/file"
+            echo "                         --pro: Request AI-powered analysis (Pro only)"
+            echo "  fetch <url>            Download file/archive and audit"
+            echo ""
+            echo "Manage:"
+            echo "  approve <id>           Move approved code out of quarantine"
+            echo "  reject <id>            Delete quarantined code"
+            echo "  list                   Show quarantine status"
+            echo ""
+            echo "Account:"
+            echo "  login                  Authenticate with Sigil cloud API"
+            echo "  logout                 Remove stored credentials"
+            echo ""
+            echo "Quick start:  sigil install"
+            echo ""
+            echo "A protective mark for every line of code."
+            ;;
+        *)
+            echo "sigil: unknown command '$command'"
+            echo "Run 'sigil help' for usage."
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

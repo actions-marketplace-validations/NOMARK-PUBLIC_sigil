@@ -1,0 +1,126 @@
+# Sigil runtime data
+.sigil/
+
+# Environment
+.env
+.env.local
+.env.production
+.env.*.production
+.env.*.local
+**/.env.production
+**/.env.*.production
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Rust
+target/
+Cargo.lock
+
+# IDE
+.vscode/
+.idea/
+.claude/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Testing
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+test-results/
+playwright-report/
+
+# Internal documentation (deployment notes, infrastructure details)
+docs/internal/
+docs/plans/
+
+# Build artifacts
+*.whl
+*.tar.gz
+*.tgz
+*.zip
+supabase/.temp/
+
+# Log files (contain sensitive infrastructure data)
+*.log
+*_progress.log
+*_deployment.log
+migration_*.log
+classification_*.log
+
+# Internal documentation (deployment notes, infrastructure details)
+docs/internal/
+docs/plans/
+docs/Testing
+*.docx
+terraform.tfstate
+terraform.tfstate.backup
+*.tfstate
+ui-ux-pro-max
+
+# BEGIN NOMARK telemetry ignore — managed by scripts/ensure-telemetry-ignored.cjs
+# NOMARK telemetry — high-churn session state, flows to portfolio via graph-portfolio-sync.
+# Do not hand-commit these paths. Edit the canonical list in scripts/ensure-telemetry-ignored.cjs.
+.nomark/metrics/trust/events/
+.nomark/metrics/trust/graph.json
+.nomark/metrics/trust/ledger.jsonl
+.nomark/metrics/trust/pending-audit.json
+.nomark/metrics/trust/preferences/preferences.json
+.nomark/metrics/trust/reports/
+.nomark/metrics/trust/score.json
+.nomark/metrics/drift.json
+.nomark/metrics/costs.jsonl
+.nomark/metrics/relay-log.jsonl
+.nomark/observations/
+tasks/instincts/pending/
+tasks/instincts/index.json
+# END NOMARK telemetry ignore
+.vercel
+
+# Stray nested NOMARK dirs — canonical .nomark is the repo root one; tools run
+# inside subprojects create these duplicates. Keep them out of git.
+/cli/.nomark/
+/sigil-skill/.nomark/
+
+# chains/ — NOMARK Chains subsystem, kept out of this repo for now (owner, 2026-06-12).
+# Contains binaries (brand PDFs) and runtime artifact dirs; revisit before adding.
+/chains/
+
+# Nomark Method — local telemetry & learning state
+.nomark/runtime/
+.nomark/memory/
+.nomark/metrics/
+.nomark/sessions/
+.nomark/observations/
+.nomark/peers/
+.nomark/briefs/
+.nomark/mcp-health.json
+tasks/instincts/pending/
+tasks/instincts/index.json
